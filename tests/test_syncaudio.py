@@ -1389,5 +1389,51 @@ class StopTest(unittest.TestCase):
         self.assertNotEqual(state["output"], "BlackHole 2ch", "no app could be heard")
 
 
+class LinkPauseTest(unittest.TestCase):
+    """The AirDrop link (and busy Wi-Fi) goes quiet for a few seconds now and then. 2.0.2 hung up there -
+    the listener after 3 s ("lost the host (timed out)"), the host after 5 s without STATS ("connection
+    closed") - and each time took 5-10 s to reconnect. A pause shorter than LINK_TIMEOUT is ridden out."""
+
+    def test_the_listener_waits_out_a_pause_in_the_audio(self):
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen()
+        done = threading.Event()
+
+        def pausing_host():                 # answers HELLO, then nothing for 4 s
+            conn, _ = srv.accept()
+            sa.recv_frame(conn)
+            conn.sendall(sa.frame(sa.HEADER, json.dumps({"rate": 48000, "channels": 2, "delay": 0.45, "name": "Den",
+                                                         "version": "2.0.3", "proto": 2, "codec": "pcm"}).encode()))
+            done.wait(6)
+            conn.close()
+        threading.Thread(target=pausing_host, daemon=True).start()
+        client = sa.Client("127.0.0.1", lambda *a, **kw: None, port=srv.getsockname()[1], log=quiet)
+        client.start()
+        try:
+            self.assertTrue(wait_until(lambda: client.phase == "connected", 5), client.problem)
+            time.sleep(4.0)
+            self.assertEqual(client.phase, "connected")
+            self.assertGreaterEqual(sa.LINK_TIMEOUT, 10)
+        finally:
+            client.stop()
+            done.set()
+            srv.close()
+
+    def test_the_host_keeps_a_listener_whose_reports_pause(self):
+        port = free_port()
+        host = sa.Host(RATE, 2, 0.45, port, "Den", log=quiet)
+        host.start()
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                s.sendall(sa.frame(sa.HELLO, json.dumps({"magic": sa.MAGIC, "name": "Sam", "version": "2.0.3",
+                                                          "proto": sa.PROTO}).encode()))
+                self.assertEqual(sa.recv_frame(s)[0], sa.HEADER)
+                time.sleep(6.5)                 # no STATS: past the 5 s that hung up before
+                self.assertEqual([l["name"] for l in host.listeners()], ["Sam"])
+        finally:
+            host.stop()
+
+
 if __name__ == "__main__":
     unittest.main()

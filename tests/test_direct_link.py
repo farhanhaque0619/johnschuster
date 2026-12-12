@@ -144,6 +144,43 @@ class DirectLinkTest(unittest.TestCase):
         self.assertIsNone(client.problem)
 
 
+@unittest.skipUnless(has_ipv6(), "needs IPv6 (the AirDrop link is IPv6)")
+@unittest.skipUnless(has_fake, "needs the test build of libsacore")
+class ReconnectTest(unittest.TestCase):
+    def test_after_a_drop_it_goes_straight_back_over_the_link(self):
+        """2.0.2 tried the network address again first on every reconnect: 3 s more of silence each time."""
+        port = free_port()
+        host = sa.Host(RATE, 2, 0.45, port, "Den", log=quiet)
+        host.start()
+        fsd = FakeSoundDevice(15)
+        found = [{"name": "Den", "ip": ISOLATED_AT, "address": "::1", "port": port}]
+
+        def open_output(rate, channels, player, reason="start", level=None):
+            return ae.AudioOutput(fsd, 2, rate, player, client.settings, {}, log=quiet, reason=reason, level=level)
+        client = sa.Client(ISOLATED_AT, open_output, port, "Sam", log=quiet, host_label="Den")
+        clicks = sa.ClickSource(RATE, 2, host.on_block)
+        with hermetic(), isolated_network() as tries, \
+                mock.patch.object(sa.discovery, "dns_sd", return_value="/usr/bin/dns-sd"), \
+                mock.patch.object(sa.discovery, "p2p_hosts", return_value=found) as lookup:
+            clicks.start()
+            client.start()
+            try:
+                connected = lambda: any(l["state"] == "in_sync" for l in host.listeners())    # noqa: E731
+                self.assertTrue(wait_until(connected, 15), host.listeners())
+                before = [c.args[0] for c in tries.call_args_list].count(ISOLATED_AT)
+                client._conn.shutdown(socket.SHUT_RDWR)             # the link drops
+                self.assertTrue(wait_until(lambda: client.phase != "connected", 5))
+                self.assertTrue(wait_until(lambda: client.phase == "connected", 10), client.problem)
+                after = [c.args[0] for c in tries.call_args_list].count(ISOLATED_AT)
+            finally:
+                clicks.close()
+                client.stop()
+                host.stop()
+        self.assertEqual((before, after), (1, 1))           # the network address only the first time
+        self.assertEqual(lookup.call_count, 1)              # and the link looked up once
+        self.assertEqual(client.route, "direct")
+
+
 class IsolatedTest(unittest.TestCase):
     def test_says_plainly_when_the_wifi_keeps_the_macs_apart(self):
         client = sa.Client(ISOLATED_AT, lambda *a, **k: None, free_port(), "Sam", log=quiet, host_label="Den")

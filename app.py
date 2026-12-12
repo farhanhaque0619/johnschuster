@@ -39,7 +39,7 @@ import syncaudio as sa
 import updater
 
 APP_NAME = "SyncAudio"
-VERSION = "2.0.2"
+VERSION = "2.0.3"
 DOWNLOAD_URL = "https://github.com/farhanhaque0619/johnschuster/releases/latest"
 BLACKHOLE_URL = "https://existential.audio/downloads/BlackHole2ch-0.7.1.pkg"
 BLACKHOLE_SHA256 = "57b540f27a3e29c37e310e01bee0fdfab76733087e47f997ef9dccf851400dcf"
@@ -299,7 +299,11 @@ class Controller:
         sa.APP_VERSION = self.build.get("version") or VERSION
         self.update_info = {"state": "idle", "available": False, "version": None, "message": ""}
         self.on_quit = None     # set by the window: closes the app
-        self.events: deque = deque(maxlen=40)
+        self.events: deque = deque(maxlen=200)
+        # The log as it was when the app last quit (or was quit for an update): diagnostics taken after a
+        # restart still say what happened before it (a join that failed, then a relaunch, said nothing).
+        self.log_file = self.prefs_file.parent / "log.jsonl"
+        self.earlier_events = self._read_log()
         self.history: deque = deque(maxlen=180)     # one sample a second, for diagnostics
         self.scan_errors: dict = {}
         self.probe_result = None
@@ -358,8 +362,32 @@ class Controller:
                 self._log(f"couldn't save settings: {e}")
 
     def _log(self, msg: str):
-        self.events.append({"t": time.time(), "msg": msg})
+        entry = {"t": time.time(), "msg": msg}
+        self.events.append(entry)
         print(msg, flush=True)
+        try:
+            with open(getattr(self, "log_file", None) or os.devnull, "a") as f:
+                f.write(json.dumps(entry) + "\n")
+        except OSError:
+            pass
+
+    LOG_KEEP = 300
+
+    def _read_log(self) -> list:
+        """The last LOG_KEEP lines of the log file, which is cut back to them (it only grows by _log)."""
+        try:
+            self.log_file.parent.mkdir(parents=True, exist_ok=True)
+            lines = self.log_file.read_text().splitlines()[-self.LOG_KEEP:] if self.log_file.exists() else []
+            self.log_file.write_text("".join(line + "\n" for line in lines))
+        except OSError:
+            return []
+        out = []
+        for line in lines:
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                pass
+        return out
 
     def _recover_sound_output(self):
         """If the app died while sharing, the Mac's sound is still pointed at
@@ -409,7 +437,7 @@ class Controller:
                 iface = discovery.interface_for(ip)
                 if iface:
                     sweep, broadcast = discovery.Sweep(ip, iface[0]), iface[1]
-            targets = {"255.255.255.255", *self.prefs.get("known_hosts", [])}
+            targets = {"255.255.255.255", *(h for h in self.prefs.get("known_hosts", []) if ":" not in h)}
             if self.room_browser:
                 targets.update(self.room_browser.found.values())
             if self.room:
@@ -452,7 +480,8 @@ class Controller:
     def _remember(self, addresses):
         """Macs we've played with: looked for directly next time."""
         known = self.prefs.get("known_hosts", [])
-        fresh = [a for a in addresses if a and a not in known]
+        # (not the AirDrop link's fe80::... addresses: they mean nothing to a scan, which is IPv4)
+        fresh = [a for a in addresses if a and ":" not in a and a not in known]
         if fresh:
             self.prefs["known_hosts"] = (fresh + known)[:10]
             self._save_prefs()
@@ -544,7 +573,7 @@ class Controller:
             if isinstance(s, sa.JoinSession) and s.address == member["ip"] and s.port == port:
                 s.from_room = True
                 return
-            self.join(member["ip"], port=port, from_room=True)
+            self.join(member["ip"], port=port, from_room=True, name=member.get("name"))
 
     def play(self, sid: str | None):
         """Whose music the room hears (None: nobody's)."""
@@ -627,7 +656,7 @@ class Controller:
                 self._save_prefs()
             return True
 
-    def join(self, address: str, port: int | None = None, from_room: bool = False) -> bool:
+    def join(self, address: str, port: int | None = None, from_room: bool = False, name: str | None = None) -> bool:
         address = (address or "").strip()
         if not address:
             return False
@@ -639,7 +668,12 @@ class Controller:
             probes = (ae.GcTimer(), ae.GilProbe())
             # Its Bonjour name, if it's one we've seen: on Wi-Fi that keeps devices apart, the address won't
             # answer and the name is how it's found over the AirDrop link instead.
-            label = next((n["name"] for n in self.nearby if n.get("address") == address), None)
+            label = next((n["name"] for n in self.nearby if n.get("address") == address), name)
+            if from_room and name:
+                # A room keeps the address a Mac had when it was last heard from - after a move to another
+                # Wi-Fi, often gone. Seen nearby by name since: its address now.
+                address = next((n["address"] for n in self.nearby if n.get("name") == name and n.get("sharing")),
+                               address)
             try:
                 self.refresh_devices()      # the output macOS plays on now (AirPods put in since), not at launch
                 session = sa.JoinSession(self.sd, address, self.name, settings=self.settings,
@@ -850,6 +884,7 @@ class Controller:
             "settings": {**self.state()["settings"], "offset_ms_1x": self.prefs.get("offset_ms_1x")},
             "history": list(self.history),
             "events": list(self.events),
+            "earlier_events": self.earlier_events[-150:],
             "probe": self.probe_result,
             "coreaudiod_overloads": coreaudio_overloads() if sys.platform == "darwin" else None,
         }

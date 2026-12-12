@@ -1029,7 +1029,7 @@ class Host:
         try:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, _Peer.SNDBUF)
-            sock.settimeout(5)
+            sock.settimeout(LINK_TIMEOUT)
             kind, payload = recv_frame(sock)
             hello = json.loads(payload)
             if kind != HELLO or hello.get("magic") != MAGIC:
@@ -1178,6 +1178,12 @@ def isolated(name: str) -> dict:
         "within a few metres. Or put both Macs on a network that lets devices talk to each other: the Wi-Fi "
         "where this worked before, or a home router. (A phone's hotspot may not: iPhones often keep devices "
         "apart too.)")}
+
+
+# How long a connection may go quiet before either end gives up on it. The AirDrop link (and busy Wi-Fi)
+# pauses for a few seconds now and then; hanging up there turned each pause into 5-10 s of reconnecting
+# (2.0.2 over the link: "lost the host (timed out)" after 3 s, "connection closed" after the host's 5 s).
+LINK_TIMEOUT = 15.0
 
 
 def connect(ip: str, port: int, timeout: float = 3.0) -> socket.socket:
@@ -1375,6 +1381,16 @@ class Client:
     def _connect_any(self, ip: str):
         """The host's network address; if that doesn't take a connection, the AirDrop link (Wi-Fi that
         keeps devices apart shows Macs to each other but drops every connection between them)."""
+        if self._direct and ":" not in ip:
+            # The network address didn't answer last time and the link did: straight there (the 3 s the
+            # network address takes to not answer were silence on every reconnect).
+            try:
+                sock = connect(self._direct, self.port, timeout=3)
+            except OSError:
+                self._direct = None         # (looked up afresh below)
+            else:
+                self.route = "direct"
+                return self._session(self._direct, sock)
         try:
             sock, self.route = connect(ip, self.port, timeout=3), "network"
         except OSError as e:
@@ -1401,7 +1417,7 @@ class Client:
         announces). None if it isn't there (or this isn't a Mac)."""
         if not discovery.dns_sd():
             return None
-        hosts = discovery.p2p_hosts(names=[self.host_label] if self.host_label else None, seconds=2.5)
+        hosts = discovery.p2p_hosts(names=[self.host_label] if self.host_label else None, seconds=5.0)
         for h in hosts:
             if h["name"] == self.host_label or h["ip"] == ip or len(hosts) == 1:
                 return h["address"]
@@ -1418,6 +1434,7 @@ class Client:
         self._conn = sock
         stop = threading.Event()
         try:
+            sock.settimeout(LINK_TIMEOUT)       # (connect()'s 3 s was only for getting through)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             hello = {"magic": MAGIC, "name": self.name, "version": APP_VERSION, "proto": PROTO, "engine": ae.ENGINE,
                      "codecs": ["opus"] if codec.available() else []}

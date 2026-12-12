@@ -488,6 +488,67 @@ class BuildSelfTestTest(unittest.TestCase):
             self.assertEqual(self.run_self_test()[0], 0)
 
 
+class LogTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def controller(self):
+        return app.Controller(sd=FakeSoundDevice(), prefs_file=self.tmp / "prefs.json", scan=False)
+
+    def test_what_happened_before_a_relaunch_is_still_in_the_diagnostics(self):
+        # Saifan's join failed, the app was quit and opened again, and the diagnostics said nothing
+        c = self.controller()
+        c._log("! This Wi-Fi network keeps devices apart")
+        c.shutdown()
+        again = self.controller()
+        try:
+            diag = json.loads(again.diagnostics())
+            self.assertIn("! This Wi-Fi network keeps devices apart", [e["msg"] for e in diag["earlier_events"]])
+        finally:
+            again.shutdown()
+
+    def test_the_log_file_is_kept_short(self):
+        c = self.controller()
+        for i in range(app.Controller.LOG_KEEP + 50):
+            c._log(f"line {i}")
+        c.shutdown()
+        again = self.controller()
+        try:
+            self.assertEqual(len(again.earlier_events), app.Controller.LOG_KEEP)
+            self.assertEqual(again.earlier_events[-1]["msg"], f"line {app.Controller.LOG_KEEP + 49}")
+            self.assertLessEqual(len(again.log_file.read_text().splitlines()), app.Controller.LOG_KEEP)
+        finally:
+            again.shutdown()
+
+    def test_addresses_on_the_airdrop_link_are_not_kept_for_scans(self):
+        c = self.controller()
+        try:
+            c._remember(["fe80::402:faff:fe22:4126", "172.20.2.57"])
+            self.assertEqual(c.prefs["known_hosts"], ["172.20.2.57"])
+        finally:
+            c.shutdown()
+
+    def test_a_room_join_goes_where_the_mac_is_now(self):
+        # the room still had Farhan at his campus address; Bonjour shows him sharing on this Wi-Fi
+        c = self.controller()
+        c.nearby = [{"name": "Farhans-MacBook-Pro", "address": "172.20.2.57", "sharing": True}]
+        made = []
+
+        class Join:
+            def __init__(self, sd, address, name, **kw):
+                made.append((address, kw.get("host_label")))
+
+            def start(self):
+                return self
+        try:
+            with mock.patch.object(app.sa, "JoinSession", Join), mock.patch.object(c, "_started"):
+                c.join("10.49.37.174", from_room=True, name="Farhans-MacBook-Pro")
+            self.assertEqual(made, [("172.20.2.57", "Farhans-MacBook-Pro")])
+        finally:
+            c.session = None
+            c.shutdown()
+
+
 class FirewallTest(unittest.TestCase):
     def test_reads_the_firewall(self):
         on, off = "Firewall is enabled. (State = 1)", "Firewall is disabled. (State = 0)"

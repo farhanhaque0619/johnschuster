@@ -159,8 +159,17 @@ def p2p_hosts(service: str = SERVICE, seconds: float = 3.0, names=None) -> list:
     if wanted is None:
         browse = _read([tool, *P2P, "-B", service, "local"], seconds)
         wanted = {p[1] for p in map(parse_browse_line, browse.splitlines()) if p and p[0] == "Add"}
+
+    def on_link(text):          # (the AirDrop link's answer can take a few seconds to come; stop once it has)
+        for _, _, index in parse_targets(text):
+            try:
+                if is_p2p_interface(socket.if_indextoname(index)):
+                    return True
+            except OSError:
+                pass
+        return False
     for name in sorted(wanted):
-        text = _read([tool, *P2P, "-L", name, service, "local"], seconds)
+        text = _read([tool, *P2P, "-L", name, service, "local"], seconds, on_link)
         ip, _ = parse_resolve(text)
         for host, port, index in parse_targets(text):
             try:
