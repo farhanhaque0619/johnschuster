@@ -39,7 +39,7 @@ import syncaudio as sa
 import updater
 
 APP_NAME = "SyncAudio"
-VERSION = "2.0.3"
+VERSION = "2.0.4"
 DOWNLOAD_URL = "https://github.com/farhanhaque0619/johnschuster/releases/latest"
 BLACKHOLE_URL = "https://existential.audio/downloads/BlackHole2ch-0.7.1.pkg"
 BLACKHOLE_SHA256 = "57b540f27a3e29c37e310e01bee0fdfab76733087e47f997ef9dccf851400dcf"
@@ -299,6 +299,7 @@ class Controller:
         sa.APP_VERSION = self.build.get("version") or VERSION
         self.update_info = {"state": "idle", "available": False, "version": None, "message": ""}
         self.on_quit = None     # set by the window: closes the app
+        self._shutdown_lock, self._shut_down = threading.Lock(), False
         self.events: deque = deque(maxlen=200)
         # The log as it was when the app last quit (or was quit for an update): diagnostics taken after a
         # restart still say what happened before it (a join that failed, then a relaunch, said nothing).
@@ -966,7 +967,19 @@ class Controller:
             where = ""
         self.copy(self.summary(report) + where, limit=None)
 
-    def shutdown(self):
+    def shutdown(self, timeout: float = 8.0):
+        """Stop everything this app started: the session (the Mac's sound output goes back from BlackHole), and
+        every dns-sd it runs - which would otherwise outlive it, announcing a share that isn't there. Once; at
+        most `timeout` s, so quitting never hangs on it."""
+        with self._shutdown_lock:
+            if self._shut_down:
+                return
+            self._shut_down = True
+        done = threading.Thread(target=self._shutdown, name="shutdown", daemon=True)
+        done.start()
+        done.join(timeout)
+
+    def _shutdown(self):
         self.running = False
         for thing in (self.room_browser, self.room_ad, self.room):
             if thing:
@@ -1177,6 +1190,15 @@ def self_test() -> int:
     return 0
 
 
+def dark_mode() -> bool:
+    """macOS in Dark Mode (the window's background before the page draws, so it doesn't flash white)."""
+    try:
+        return subprocess.run(["defaults", "read", "-g", "AppleInterfaceStyle"], capture_output=True, text=True,
+                              timeout=2, close_fds=False).stdout.strip().lower() == "dark"
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog=APP_NAME)
     ap.add_argument("--browser", action="store_true", help="open in the browser instead of a window")
@@ -1228,8 +1250,13 @@ def main(argv=None):
     result = {"ok": not args.smoke_test}
     try:
         if webview:
-            window = webview.create_window(APP_NAME, url, width=460, height=780, min_size=(400, 600))
+            window = webview.create_window(APP_NAME, url, width=460, height=780, min_size=(400, 600),
+                                           background_color="#1c1c1e" if dark_mode() else "#f5f5f7")
             controller.on_quit = window.destroy
+            # Cmd-Q: pywebview lets macOS end the process straight after this event - the `finally` below
+            # never runs - so the cleanup happens here (else the sound output stays on BlackHole and the
+            # Bonjour announcements of this Mac's share go on after it).
+            window.events.closing += lambda: controller.shutdown()
             gc.freeze()     # the app as it starts stays: see Controller._started
             if args.smoke_test:     # the build opens the real window once, checks the UI drew, and quits
                 def check():
@@ -1258,6 +1285,12 @@ def main(argv=None):
         server.server_close()
     if not result["ok"]:
         sys.exit("smoke test: the window didn't show the app")
+    if webview:
+        # Nothing of this app may linger once its window is gone: a thread still waiting on the network
+        # or PortAudio would keep the process (and its Dock icon) alive.
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
 
 
 if __name__ == "__main__":

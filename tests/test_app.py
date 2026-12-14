@@ -507,6 +507,23 @@ class LogTest(unittest.TestCase):
         finally:
             again.shutdown()
 
+    def test_quitting_cleans_up_once_and_never_hangs(self):
+        # Cmd-Q: the window's closing event runs shutdown; then macOS ends the process. A session that
+        # won't stop must not keep the app (and its Dock icon) alive.
+        c = self.controller()
+        stops = []
+
+        class Stuck:
+            def stop(self):
+                stops.append(time.monotonic())
+                time.sleep(30)
+        c.session = Stuck()
+        started = time.monotonic()
+        c.shutdown(timeout=1.0)
+        c.shutdown(timeout=1.0)                 # (the window's event, then main's finally)
+        self.assertLess(time.monotonic() - started, 2.5)
+        self.assertEqual(len(stops), 1)
+
     def test_the_log_file_is_kept_short(self):
         c = self.controller()
         for i in range(app.Controller.LOG_KEEP + 50):
